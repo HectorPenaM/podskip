@@ -3,7 +3,10 @@
 Pipeline for an episode:
   Spotify "now playing"  ->  find the show's RSS feed (iTunes Search API)
   -> download the matching episode MP3  ->  transcribe locally (faster-whisper)
-  -> Claude labels ad segments  ->  cache/<episode_id>/ads.json
+  -> an LLM labels ad segments  ->  cache/<episode_id>/ads.json
+
+The LLM is a free local model through Ollama by default (PODSKIP_LLM=ollama), or
+Claude through the Anthropic API (PODSKIP_LLM=claude).
 
 The watcher polls Spotify and seeks past cached ad ranges on whatever device is
 playing (your phone included: Spotify Connect lets the Web API control it).
@@ -38,6 +41,18 @@ USER_AGENT = "podskip/0.1"
 DRIFT_TOLERANCE_S = 10.0  # max |RSS duration - Spotify duration| to trust timestamps
 SKIP_MIN_CONFIDENCE = 0.6
 POLL_SECONDS = 1.5
+
+# Ad-detection backend: "ollama" (free, local) or "claude" (Anthropic API, paid).
+LLM_BACKEND = os.environ.get("PODSKIP_LLM", "ollama").lower()
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+if not OLLAMA_HOST.startswith("http"):
+    OLLAMA_HOST = "http://" + OLLAMA_HOST
+OLLAMA_MODEL = os.environ.get("PODSKIP_OLLAMA_MODEL", "qwen3.6:27b")
+OLLAMA_THINK = os.environ.get("PODSKIP_OLLAMA_THINK", "0") == "1"  # thinking is slow on CPU
+OLLAMA_NUM_CTX = 16384     # context window per request; a 15-min chunk is ~6k tokens
+CHUNK_SECONDS = 15 * 60    # the local model reads the transcript in windows this long...
+CHUNK_OVERLAP_S = 2 * 60   # ...overlapping by this much, so an ad at a boundary is seen whole
+MERGE_GAP_S = 5.0          # detections closer than this (across chunks) are one ad break
 
 
 def log(msg: str) -> None:
@@ -199,20 +214,44 @@ Rules:
 - Merge back-to-back ads into one segment (list sponsors comma-separated).
 - Include short transition lines that belong to the ad break ("we'll be right back", "and now back to the show") inside the segment.
 - Do NOT flag a guest discussing their own work as part of the conversation, or brief passing mentions.
+- Do NOT flag the hosts talking ABOUT advertising, sponsors, or brand deals as a topic (e.g. discussing
+  a sponsorship that happened, or how ads work). An ad is a message delivered TO the listener that
+  pitches a product or service: it typically names it, says why to buy it, and gives a URL, promo
+  code, or call to action. Conversation that merely mentions a brand is not an ad.
 - confidence: 0-1, how sure you are this whole span is ad content.
 - If there are no ads, return an empty list.
-
+{scope}
 Show: {show}
 Episode: {episode}
 
 Transcript:
 {transcript}"""
 
+CHUNK_SCOPE = """- This is only part of the episode, {start} to {end} seconds. An ad may be cut off at the
+  first or last line; still report the part of it that is in this excerpt.
+"""
+
+
+def _transcript_lines(segments: list[dict]) -> str:
+    return "\n".join(f"[{s['start']}-{s['end']}] {s['text']}" for s in segments)
+
 
 def detect_ads(transcript: dict, show: str, episode: str) -> list[dict]:
+    if LLM_BACKEND == "claude":
+        return detect_ads_claude(transcript, show, episode)
+    if LLM_BACKEND == "ollama":
+        return detect_ads_ollama(transcript, show, episode)
+    raise RuntimeError(f"Unknown PODSKIP_LLM={LLM_BACKEND!r}; use 'ollama' or 'claude'.")
+
+
+def detector_name() -> str:
+    return "claude-opus-5-5" if LLM_BACKEND == "claude" else f"ollama:{OLLAMA_MODEL}"
+
+
+def detect_ads_claude(transcript: dict, show: str, episode: str) -> list[dict]:
     import anthropic
 
-    lines = "\n".join(f"[{s['start']}-{s['end']}] {s['text']}" for s in transcript["segments"])
+    lines = _transcript_lines(transcript["segments"])
     client = anthropic.Anthropic()
     with client.beta.messages.stream(
         model="claude-opus-5-5",
@@ -220,7 +259,7 @@ def detect_ads(transcript: dict, show: str, episode: str) -> list[dict]:
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
         output_config={"effort": "medium", "format": {"type": "json_schema", "schema": AD_SCHEMA}},
-        messages=[{"role": "user", "content": AD_PROMPT.format(show=show, episode=episode, transcript=lines)}],
+        messages=[{"role": "user", "content": AD_PROMPT.format(scope="", show=show, episode=episode, transcript=lines)}],
     ) as stream:
         msg = stream.get_final_message()
     if msg.stop_reason == "refusal":
@@ -230,6 +269,98 @@ def detect_ads(transcript: dict, show: str, episode: str) -> list[dict]:
     text = next(b.text for b in msg.content if b.type == "text")
     ads = json.loads(text)["ads"]
     return sorted(ads, key=lambda a: a["start"])
+
+
+def _chunks(segments: list[dict]) -> list[list[dict]]:
+    """Split transcript segments into overlapping windows of ~CHUNK_SECONDS."""
+    if not segments:
+        return []
+    out, start, last_end = [], 0.0, segments[-1]["end"]
+    while True:
+        end = start + CHUNK_SECONDS
+        chunk = [s for s in segments if s["end"] > start and s["start"] < end]
+        if chunk:
+            out.append(chunk)
+        if end >= last_end:
+            return out
+        start = end - CHUNK_OVERLAP_S
+
+
+def _ollama_ads(prompt: str) -> list[dict]:
+    """One request to the local model; returns its raw 'ads' list."""
+    body = {
+        "model": OLLAMA_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "format": AD_SCHEMA,
+        "think": OLLAMA_THINK,
+        "options": {"num_ctx": OLLAMA_NUM_CTX, "temperature": 0.2},
+    }
+    try:
+        r = requests.post(f"{OLLAMA_HOST}/api/chat", json=body, timeout=3600)
+    except requests.ConnectionError:
+        raise RuntimeError(f"Can't reach Ollama at {OLLAMA_HOST}. Is it running? (start the Ollama app)")
+    if r.status_code != 200:
+        raise RuntimeError(f"Ollama error {r.status_code}: {r.text[:300]}")
+    data = r.json()
+    if data.get("done_reason") == "length":
+        raise RuntimeError("Local model output was cut off (context or length limit).")
+    return json.loads(data["message"]["content"])["ads"]
+
+
+def _clean(ads: list[dict], lo: float, hi: float) -> list[dict]:
+    """Drop or fix malformed entries a local model may produce; clamp to the chunk's time span."""
+    out = []
+    for a in ads:
+        try:
+            start, end = max(float(a["start"]), lo), min(float(a["end"]), hi)
+            conf = min(max(float(a["confidence"]), 0.0), 1.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end - start < 2:  # nothing useful to skip
+            continue
+        kind = a.get("kind") if a.get("kind") in ("host_read", "inserted", "self_promo") else "inserted"
+        out.append({"start": round(start, 1), "end": round(end, 1), "kind": kind,
+                    "sponsor": str(a.get("sponsor", "")).strip(), "confidence": round(conf, 2)})
+    return out
+
+
+def _merge(ads: list[dict]) -> list[dict]:
+    """Merge overlapping or back-to-back detections (e.g. the same ad seen in two chunks)."""
+    merged: list[dict] = []
+    for a in sorted(ads, key=lambda a: a["start"]):
+        if merged and a["start"] <= merged[-1]["end"] + MERGE_GAP_S:
+            m = merged[-1]
+            if a["end"] - a["start"] > m["end"] - m["start"]:
+                m["kind"] = a["kind"]
+            m["end"] = max(m["end"], a["end"])
+            m["confidence"] = max(m["confidence"], a["confidence"])
+            names = [n.strip() for n in (m["sponsor"] + "," + a["sponsor"]).split(",") if n.strip()]
+            m["sponsor"] = ", ".join(dict.fromkeys(names))
+        else:
+            merged.append(dict(a))
+    return merged
+
+
+def detect_ads_ollama(transcript: dict, show: str, episode: str) -> list[dict]:
+    chunks = _chunks(transcript["segments"])
+    found: list[dict] = []
+    for i, chunk in enumerate(chunks, 1):
+        lo, hi = chunk[0]["start"], chunk[-1]["end"]
+        log(f"  [{OLLAMA_MODEL}] part {i}/{len(chunks)} ({fmt(lo)} -> {fmt(hi)})...")
+        prompt = AD_PROMPT.format(
+            scope=CHUNK_SCOPE.format(start=lo, end=hi), show=show, episode=episode,
+            transcript=_transcript_lines(chunk),
+        )
+        t0 = time.time()
+        try:
+            raw = _ollama_ads(prompt)
+        except (json.JSONDecodeError, KeyError):  # malformed JSON: try once more
+            raw = _ollama_ads(prompt)
+        ads = _clean(raw, lo, hi)
+        log(f"    {len(ads)} ad(s) in {time.time() - t0:.0f}s")
+        found.extend(ads)
+    return _merge(found)
 
 
 # --------------------------------------------------------------------------- Analysis pipeline
@@ -266,11 +397,12 @@ def analyze(ep: dict) -> dict | None:
         transcript = transcribe(audio)
         tfile.write_text(json.dumps(transcript, indent=1), encoding="utf-8")
 
-    log("  Asking Claude to find the ads...")
+    log(f"  Finding the ads with {detector_name()}...")
     ads = detect_ads(transcript, ep["show"], ep["name"])
     drift = transcript["duration_s"] - ep["duration_s"]
     result = {
         "episode_id": ep["id"],
+        "detector": detector_name(),
         "show": ep["show"],
         "episode": ep["name"],
         "rss_title": rss_title,
