@@ -1,0 +1,5 @@
+anthropic
+spotipy
+faster-whisper
+feedparser
+requests
