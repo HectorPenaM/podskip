@@ -383,6 +383,7 @@ def analyze(ep: dict) -> dict | None:
         log(f"  Feed found ({feed}) but no matching episode in it.")
         return None
     audio_url, rss_title = match
+    log(f"  RSS audio: {audio_url}")
 
     audio = folder / "audio.mp3"
     if not audio.exists():
@@ -406,6 +407,7 @@ def analyze(ep: dict) -> dict | None:
         "show": ep["show"],
         "episode": ep["name"],
         "rss_title": rss_title,
+        "rss_audio_url": audio_url,
         "rss_duration_s": transcript["duration_s"],
         "spotify_duration_s": ep["duration_s"],
         "drift_s": round(drift, 1),
